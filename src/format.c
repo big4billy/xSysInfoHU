@@ -107,7 +107,7 @@ static void format_mmu_value(char *buffer, size_t size)
     }
 }
 
-static void format_mmu_address(char *buffer, size_t size, ULONG address)
+void format_mmu_address(char *buffer, size_t size, ULONG address)
 {
     APTR phys = mmu_physical_address((APTR)address);
 
@@ -194,7 +194,7 @@ static void format_agnus_value(char *buffer, size_t size)
     }
 }
 
-static void format_denise_value(char *buffer, size_t size)
+void format_denise_value(char *buffer, size_t size)
 {
     switch (hw_info.denise_type) {
         case DENISE_OCS:
@@ -239,7 +239,7 @@ static void format_paula_value(char *buffer, size_t size)
     }
 }
 
-static void format_gary_value(char *buffer, size_t size)
+void format_gary_value(char *buffer, size_t size)
 {
     switch (hw_info.gary_type) {
         case GARY_A1000:
@@ -374,8 +374,8 @@ ULONG scale_speed_value(ULONG value, ULONG max_value, ULONG extent,
         /* Linear scale */
         return (ULONG)(((unsigned long long)value * extent) / max_value);
     } else {
-        /* Shrink mode: A3000 at 100% */
-        ULONG a4000_value = reference_systems[REF_A3000].dhrystones;
+        /* Shrink mode: keep the A4000/040 reference at 100%. */
+        ULONG a4000_value = reference_systems[REF_A4000_040].dhrystones;
         ULONG ref_width = extent;
         if (value <= a4000_value) {
             return (ULONG)(((unsigned long long)value * ref_width) / a4000_value);
@@ -388,7 +388,7 @@ ULONG scale_speed_value(ULONG value, ULONG max_value, ULONG extent,
 
 ULONG speed_scale_max(BarScale scale)
 {
-    ULONG reference = reference_systems[REF_A4000].dhrystones;
+    ULONG reference = reference_systems[REF_A4000_060].dhrystones;
     return scale == SCALE_EXPAND ? get_max_dhrystones() :
                                   (reference ? reference * 2 : 1);
 }

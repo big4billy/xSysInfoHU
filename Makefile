@@ -31,9 +31,12 @@ MMU_LIBS = $(addprefix $(MMU_LIB_DIR)/,$(addsuffix .library,$(MMU_LIB_NAMES)))
 # The floppy carries MMULib's default MMU-Configuration plus GVPInit, which
 # keeps 040/060 GVP boards from bursting into Zorro II space. GVPInit only
 # acts on the GVP boards it finds through expansion.library.
+# P5Init sets up Phase 5 boards, but probes their registers on any 040/060
+# machine, so the configuration runs it only for Phase 5 product IDs.
 MMU_GVPINIT = $(DOWNLOAD_DIR)/MMULib/Install/GVPInit
+MMU_P5INIT = $(DOWNLOAD_DIR)/MMULib/Install/P5Init
 MMU_CONFIG = $(DOWNLOAD_DIR)/MMULib/EnvArc/MMU-Configuration
-MMU_FILES = $(MMU_LIBS) $(MMU_GVPINIT) $(MMU_CONFIG)
+MMU_FILES = $(MMU_LIBS) $(MMU_GVPINIT) $(MMU_P5INIT) $(MMU_CONFIG)
 FD2PRAGMA_TYPES = $(HOME)/.fd2pragma.types
 
 # Include paths for the downloaded developer files
@@ -288,7 +291,8 @@ $(STACK_OBJ): $(STACK_SRC)
 
 src/loading.o: src/loading.c src/loading.h Makefile
 	@echo "  CC    $@"
-	@$(CC) $(LOADING_CFLAGS) -DXSYSINFO_VERSION='"$(FULL_VERSION)"' -c -o $@ $<
+	@$(CC) $(LOADING_CFLAGS) -DXSYSINFO_VERSION='"$(FULL_VERSION)"' \
+		-DXSYSINFO_DATE='"$(ADATE)"' -c -o $@ $<
 
 $(LOADING_LOADER): src/loading.o
 	@echo "  LINK  $@"
@@ -371,6 +375,7 @@ DISK_TITLE = $(shell printf '%s' "xSysInfo-$(FULL_VERSION)" | \
 
 # Downloads directory and files
 OPENPCI_LHA = $(DOWNLOAD_DIR)/openpci68k.lha
+AMINET_MIRRORS ?= https://aminet.net https://ftp.fau.de/aminet
 
 # Build the floppy's smaller PCI database without modifying the submodule.
 PCI_BUILD_DIR = build/pci
@@ -379,9 +384,9 @@ PCI_GENERATOR = 3rdparty/identify/update-pci.py
 PCI_DB = $(PCI_BUILD_DIR)/pci.db
 
 # MD5 checksums for verification
-OPENPCI_MD5 = 503e64676537e6f7fe9ed58271d533b2
-MMULIB_MD5 = 1e63e42c9d2895d22f896b6d90c26353
-MU_MANUAL_MD5 = 98ce060266ec1ac2dece921f431253b1
+OPENPCI_MD5 = 2d0487dc2d9779d9ff7a17df898981f0
+MMULIB_MD5 = 26bea62b0004a984a911c73ea2051d1a
+MU_MANUAL_MD5 = 42dacdd237a495332992b595a7f7493c
 
 .PHONY: identify-all disk download-libs pci-db
 
@@ -422,6 +427,29 @@ echo "Expected MD5: $(2)"; \
 echo "Got MD5: $$actual"
 endef
 
+# Reject HTTP errors and try another mirror without accepting unchecked data.
+# Publish the archive only after verification, so failed downloads cannot
+# leave an error page or partial archive that make considers up to date.
+define download_aminet
+@set -e; \
+if [ -f "$@" ] && $(call verify_md5_cmd,$@,$(2)); then \
+	echo "$@ already downloaded and verified"; exit 0; \
+fi; \
+for mirror in $(AMINET_MIRRORS); do \
+	echo "Downloading $(1) from $$mirror..."; \
+	if curl -fLsS --connect-timeout 10 --max-time 60 \
+		--retry 2 --retry-delay 1 "$$mirror/$(1)" -o "$@.tmp"; then \
+		if $(call verify_md5_cmd,$@.tmp,$(2)); then \
+			mv "$@.tmp" "$@"; echo "$@: OK"; exit 0; \
+		fi; \
+		$(call md5_fail_msg,$@.tmp,$(2)); \
+	fi; \
+	rm -f "$@.tmp"; \
+done; \
+echo "Failed to download a verified $(1) from any Aminet mirror"; \
+exit 1
+endef
+
 # Build the missing PowerPC assembler from a pinned source archive.
 $(VASM_PPC_ARCHIVE): | $(DOWNLOAD_DIR)
 	@echo "  DOWNLOAD $@"
@@ -439,45 +467,15 @@ $(abspath $(VASM_PPC_DIR)/vasmppc_std): $(VASM_PPC_ARCHIVE)
 
 # Download and verify openpci68k.lha
 $(OPENPCI_LHA): | $(DOWNLOAD_DIR)
-	@if [ -f "$@" ] && $(call verify_md5_cmd,$@,$(OPENPCI_MD5)); then \
-		echo "$@ already downloaded and verified"; \
-	else \
-		echo "Downloading openpci68k.lha..."; \
-		curl -sL http://aminet.net/driver/other/openpci68k.lha -o $@; \
-		if $(call verify_md5_cmd,$@,$(OPENPCI_MD5)); then \
-			echo "$@: OK"; \
-		else \
-			$(call md5_fail_msg,$@,$(OPENPCI_MD5)); rm -f $@; exit 1; \
-		fi \
-	fi
+	$(call download_aminet,driver/other/openpci68k.lha,$(OPENPCI_MD5))
 
 # Download and verify MMULib.lha
 $(MMULIB_LHA): | $(DOWNLOAD_DIR)
-	@if [ -f "$@" ] && $(call verify_md5_cmd,$@,$(MMULIB_MD5)); then \
-		echo "$@ already downloaded and verified"; \
-	else \
-		echo "Downloading MMULib.lha..."; \
-		curl -sL http://aminet.net/util/libs/MMULib.lha -o $@; \
-		if $(call verify_md5_cmd,$@,$(MMULIB_MD5)); then \
-			echo "$@: OK"; \
-		else \
-			$(call md5_fail_msg,$@,$(MMULIB_MD5)); rm -f $@; exit 1; \
-		fi \
-	fi
+	$(call download_aminet,util/libs/MMULib.lha,$(MMULIB_MD5))
 
 # Download and verify MuManual.lha
 $(MU_MANUAL_LHA): | $(DOWNLOAD_DIR)
-	@if [ -f "$@" ] && $(call verify_md5_cmd,$@,$(MU_MANUAL_MD5)); then \
-		echo "$@ already downloaded and verified"; \
-	else \
-		echo "Downloading MuManual.lha..."; \
-		curl -sL http://aminet.net/docs/misc/MuManual.lha -o $@; \
-		if $(call verify_md5_cmd,$@,$(MU_MANUAL_MD5)); then \
-			echo "$@: OK"; \
-		else \
-			$(call md5_fail_msg,$@,$(MU_MANUAL_MD5)); rm -f $@; exit 1; \
-		fi \
-	fi
+	$(call download_aminet,docs/misc/MuManual.lha,$(MU_MANUAL_MD5))
 # Extract individual MMU files once, retaining the archives' directory layout.
 # Refresh timestamps because archive members predate the downloaded archive.
 $(MMU_FILES): $(MMULIB_LHA)
@@ -563,7 +561,13 @@ disk: $(TARGET) download-libs identify-library $(PCI_DB) TinySetPatch $(STACK) \
 	done
 	@{ cat $(MMU_CONFIG); \
 		printf '\n; Keep affected GVP 040/060 boards from bursting into Zorro II space.\n'; \
-		printf 'GVPInit\n'; } > $(DISK_FILES_DIR)/MMU-Configuration
+		printf 'GVPInit\n'; \
+		printf '\n; Set up Phase 5 boards: Blizzard 1230-IV/1240/1260, Blizzard\n'; \
+		printf '; 2040/2060, CyberStorm MK-II, CyberStorm PPC/MK-III, Blizzard PPC.\n'; \
+		printf '; P5Init probes on any 040/060, so run it only for these boards.\n'; \
+		for product in 17 24 25 100 110; do \
+			printf 'For 8512 %s P5Init\n' $$product; \
+		done; } > $(DISK_FILES_DIR)/MMU-Configuration
 	@echo "  DISK"
 	@xdftool $(DISK) format "$(DISK_TITLE)"
 	@xdftool $(DISK) write $(DISK_FILES_DIR)/$(TARGET) $(TARGET)
@@ -575,6 +579,7 @@ disk: $(TARGET) download-libs identify-library $(PCI_DB) TinySetPatch $(STACK) \
 	done
 	@xdftool $(DISK) makedir Libs/mmu
 	@xdftool $(DISK) write $(MMU_GVPINIT) Libs/mmu/GVPInit
+	@xdftool $(DISK) write $(MMU_P5INIT) Libs/mmu/P5Init
 	@xdftool $(DISK) makedir Prefs
 	@xdftool $(DISK) makedir Prefs/Env-Archive
 	@xdftool $(DISK) write $(DISK_FILES_DIR)/MMU-Configuration Prefs/Env-Archive/MMU-Configuration

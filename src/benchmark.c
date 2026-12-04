@@ -35,21 +35,24 @@ extern struct ExecBase *SysBase;
 /* Global benchmark results */
 BenchmarkResults bench_results;
 
-/* Reference system data (placeholder values - to be calibrated); scaled by 100 */
-    /* name,  cpu,     mhz,   dhry, mips, mfls */
+/* CPU MHz, MIPS and MFLOPS are scaled by 100; Dhrystones are per second.
+ * A3000 and A4000/060 scores were measured on hardware with GCC 16.2.
+ * Other scores remain legacy placeholders pending hardware calibration.
+ * The MIPS and MFLOPS reference columns are unused. */
+    /* name,  cpu,   mhz_x100, dhry, mips, mfls */
 const ReferenceSystem reference_systems[NUM_REFERENCE_SYSTEMS] = {
-    /* A500:  68000 @ 7.09 MHz, no FPU */
-    {"A600",  "68000",   7,   1001,   56,    0},
-    /* B2000: 68000 @ 7.09 MHz, no FPU, FastRam*/
-    {"B2000", "68000",   7,   1408,   81,    0},
-    /* A1200: 68EC020 @ 14 MHz, no FPU */
-    {"A1200", "EC020",  14,   2550,  145,    0},
-    /* A3000: 68030 / 68882 @ 25 MHz */
-    {"A3000", "68030",  25,   8300,  475,  285},
+    /* A500 PAL: 68000 @ 7.09 MHz, no FPU; hardware test pending. */
+    {"A500",  "68000",  709,   1001,   56,    0},
+    /* B2000 PAL: 68000 @ 7.09 MHz, no FPU, Fast RAM. */
+    {"B2000", "68000",  709,   1408,   81,    0},
+    /* A1200 PAL: 68EC020 @ 14.19 MHz, no FPU. */
+    {"A1200", "EC020", 1419,   2550,  145,    0},
+    /* A3000: 68030 @ 25 MHz, 68882; FPU clock unconfirmed. */
+    {"A3000", "68030", 2500,   8578,  488,   70},
     /* A4000: 68040 @ 25 MHz, internal FPU */
-    {"A4000", "68040",  25,  32809, 1867,  504},
-    /* A4000: 68040 @ 25 MHz, internal FPU */
-    {"A4000", "68060",  50,  91000, 5200,  685},
+    {"A4000", "68040", 2500,  32809, 1867,  504},
+    /* A4000 family: 68060 @ 50 MHz, internal FPU; measured on A4000T. */
+    {"A4000", "68060", 5000,  87083, 4956,  683},
 };
 
 /*
@@ -60,12 +63,26 @@ const ReferenceSystem reference_systems[NUM_REFERENCE_SYSTEMS] = {
 #define MEM_SPEED_TARGET_US 200000UL
 #define MEM_SPEED_MAX_ITERATIONS 32768UL
 
-void format_reference_label(char *buffer, size_t buffer_size, const ReferenceSystem *ref)
+void format_reference_label(char *buffer, size_t buffer_size,
+                            const ReferenceSystem *ref, BOOL full_precision)
 {
+    char clock[16];
+    ULONG mhz, fraction;
+
     if (!buffer || buffer_size == 0 || !ref) return;
 
-    snprintf(buffer, buffer_size, "%-5s %-5s %luMHz",
-             ref->name, ref->cpu, (unsigned long)ref->mhz);
+    mhz = ref->mhz_x100 / 100;
+    fraction = ref->mhz_x100 % 100;
+
+    if (full_precision && fraction) {
+        snprintf(clock, sizeof(clock), "%lu.%02lu",
+                 (unsigned long)mhz, (unsigned long)fraction);
+    } else {
+        if (!full_precision && fraction >= 50) mhz++;
+        snprintf(clock, sizeof(clock), "%lu", (unsigned long)mhz);
+    }
+    snprintf(buffer, buffer_size, "%-5s %-5s %sMHz",
+             ref->name, ref->cpu, clock);
 }
 
 /* Timer resources */
@@ -282,8 +299,40 @@ typedef struct {
     struct EClockVal start, end;
 } FrequencyFailure;
 
+/* Validate a sampled E-clock interval shared by the CPU/FPU and Dhrystone
+ * probes: the clock must be present, keep a steady frequency across the two
+ * reads (and match an already-known rate), and not advance the high word by
+ * more than the low-word wrap. Returns a static reason, or NULL when usable. */
+static const char *eclock_interval_reason(const struct EClockVal *start,
+                                          const struct EClockVal *end,
+                                          ULONG first_rate, ULONG last_rate,
+                                          ULONG expected_rate)
+{
+    if (!first_rate)
+        return "zero EClock frequency";
+    if (first_rate != last_rate || (expected_rate && first_rate != expected_rate))
+        return "EClock frequency changed";
+    if (end->ev_hi != start->ev_hi + (end->ev_lo < start->ev_lo))
+        return "invalid EClock interval";
+    return NULL;
+}
+
 /* These delimit the actual timed instructions, including a page crossing. */
 extern const UBYTE frequency_cpu_loop[], frequency_cpu_loop_end[];
+
+/* Bitplane and sprite DMA, whose share of the chip bus depends on the
+ * screen in front. Timings that depend on that bus switch them off. */
+#define DISPLAY_DMA (DMAF_RASTER | DMAF_SPRITE)
+
+/* A 68000/010 fetches the timing loop over the chip bus unless it runs in
+ * Zorro II Fast RAM: Chip RAM and $C00000 slow RAM share Agnus's slots. */
+static BOOL cpu_loop_on_chip_bus(void)
+{
+    ULONG address = (ULONG)frequency_cpu_loop;
+
+    return hw_info.cpu_type <= CPU_68010 &&
+           (address < 0x200000 || address >= 0xC00000);
+}
 
 static ULONG __attribute__((noinline, noclone, optimize("Os")))
 frequency_sample(ULONG loops, BOOL fpu, ULONG *frequency,
@@ -321,13 +370,8 @@ frequency_sample(ULONG loops, BOOL fpu, ULONG *frequency,
     last_rate = read_probe_clock(&end);
     Enable();
 
-    if (!first_rate)
-        reason = "zero EClock frequency";
-    else if (first_rate != last_rate ||
-             (*frequency && first_rate != *frequency))
-        reason = "EClock frequency changed";
-    else if (end.ev_hi != start.ev_hi + (end.ev_lo < start.ev_lo))
-        reason = "invalid EClock interval";
+    reason = eclock_interval_reason(&start, &end, first_rate, last_rate,
+                                    *frequency);
     /* A short JIT loop can finish within one tick. Zero ticks is a valid
      * sample; calibration grows the loop until the clock advances. */
     if (reason) {
@@ -600,12 +644,18 @@ static ULONG frequency_loop_time(ULONG reference_loops, BOOL fpu)
 */
 static ULONG get_mhz_cpu(BOOL precise)
 {
-
+    volatile struct Custom *hw = (volatile struct Custom *)0xdff000;
     ULONG multiplier, loop, maxMultiplier, startMultiplier;
     uint64_t count = 0, tmp, mhz = 0;
     const ULONG min_measure = !precise && SysBase->LibNode.lib_Version < 36 ?
                               1000000UL : MIN_MHZ_MEASURE;
-    APTR test; //for testing the memtype we are running in
+    const BOOL chip_bus = cpu_loop_on_chip_bus();
+    /* Display DMA delays the loop by a share that depends on the screen
+     * in front; with it off the loop runs at its zero-wait-state speed.
+     * The bitmaps stay intact and the view returns afterwards. */
+    const BOOL blank = precise && chip_bus &&
+                       hw_info.agnus_type != AGNUS_UNKNOWN;
+    UWORD dma = 0;
 
     // correction factors for fast CPUs!
     switch (hw_info.cpu_type)
@@ -628,17 +678,27 @@ static ULONG get_mhz_cpu(BOOL precise)
         }
 
 
+    if (blank) {
+        dma = hw->dmaconr & DISPLAY_DMA;
+        hw->dmacon = DISPLAY_DMA;
+    }
     for (multiplier = startMultiplier; multiplier <= maxMultiplier && count < min_measure; multiplier *= 2)
     {
         loop = CPULOOPS * multiplier;
         count = precise ?
                 frequency_loop_time(loop, FALSE) : measure_loop_overhead(loop);
         /* A failed measurement must not masquerade as a nominal clock. */
-        if (!count && precise)
-            return 0;
-        if (multiplier >= maxMultiplier || count >= min_measure) {
+        if ((!count && precise) || multiplier >= maxMultiplier ||
+            count >= min_measure) {
             break;
         }
+    }
+    if (blank) {
+        hw->dmacon = DMAF_SETCLR | dma;
+        if (g_debug_enabled)
+            debug("    cpu_mhz: chip bus loop %lu us with display DMA $%04lx, "
+                  "%lu us with it off\n",
+                  frequency_loop_time(loop, FALSE), (ULONG)dma, (ULONG)count);
     }
 
     /* Do not report a one-tick result if the coarse fallback cannot reach
@@ -657,23 +717,16 @@ static ULONG get_mhz_cpu(BOOL precise)
         {
         case CPU_68000:
         case CPU_68010:
-            // check whether we run in fastram or chipram (huge difference in speed calc!)
-            test = __builtin_return_address(0); // this gets the return address, which tells me if we are running in fast ram
-            // check whether it is fast mem!
-            if ((long unsigned int)test >= 0x200000 && (long unsigned int)test < 0xC00000)
-            {
-                /* MC68000UM, sections 8.4/8.8 and 9.4/9.8:
-                 * zero-wait-state SUBQ.L (8 clocks) + taken Bcc (10).
-                 * Differencing cancels the final, non-taken branch. */
-                if (precise)
-                    tmp = (uint64_t)loop * 18 * 100;
-                else
-                    tmp *= 204;
-            }
+            /* MC68000UM, sections 8.4/8.8 and 9.4/9.8:
+             * zero-wait-state SUBQ.L (8 clocks) + taken Bcc (10).
+             * Differencing cancels the final, non-taken branch.
+             * On the chip bus, this holds with display DMA off. */
+            if (precise)
+                tmp = (uint64_t)loop * 18 * 100;
+            else if (chip_bus)
+                tmp *= 282; // chip or ranger mem
             else
-            { // chip or ranger mem
-                tmp *= 282;
-            }
+                tmp *= 204;
             break;
         case CPU_68020:
         case CPU_68EC020:
@@ -961,13 +1014,8 @@ static ULONG dhrystone_sample(ULONG loops, BOOL disable_interrupts,
     last_rate = ReadEClock(&end);
     if (disable_interrupts) Enable();
 
-    if (!first_rate)
-        *failure = "zero EClock frequency";
-    else if (first_rate != last_rate ||
-             (*frequency && first_rate != *frequency))
-        *failure = "EClock frequency changed";
-    else if (end.ev_hi != start.ev_hi + (end.ev_lo < start.ev_lo))
-        *failure = "invalid EClock interval";
+    *failure = eclock_interval_reason(&start, &end, first_rate, last_rate,
+                                      *frequency);
     if (*failure)
         return 0;
 
@@ -1125,8 +1173,19 @@ ULONG run_dhrystone(void)
               (ULONG)hw_info.iburst_enabled, (ULONG)hw_info.dburst_enabled);
     }
 
-    if (frequency_eclock_available())
-        return run_dhrystone_chunks();
+    if (frequency_eclock_available()) {
+        ULONG chunked = run_dhrystone_chunks();
+        if (chunked)
+            return chunked;
+        /* The chunked path rejects the run when the E-clock misbehaves
+         * while interrupts are disabled, for example when ReadEClock()
+         * misses a CIA timer overflow on emulated or FPGA systems. Fall
+         * back to the loop below, the same timing the MFLOPS benchmark
+         * uses. It keeps interrupts enabled so timer.device accounts for
+         * every overflow. Its time includes interrupt work, so the score
+         * is slightly lower than a chunked one, but not zero. */
+        debug("  bench: Dhrystone chunks failed, using tolerant fallback\n");
+    }
 
     for (attempt = 0; attempt < max_attempts; attempt++) {
         if (!Dhry_Initialize()) {
@@ -1432,8 +1491,6 @@ static ULONG measure_mem_read_speed_now(volatile ULONG *src,
  * the display on compares screens, not machines. Measure Chip RAM with
  * that DMA off; the bitmaps stay intact and the view returns afterwards.
  * Copper, audio and disk DMA keep running; their share is negligible. */
-#define DISPLAY_DMA (DMAF_RASTER | DMAF_SPRITE)
-
 static BOOL chip_memory(volatile ULONG *src)
 {
     return hw_info.agnus_type != AGNUS_UNKNOWN &&
